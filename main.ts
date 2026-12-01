@@ -1,70 +1,85 @@
-// Entry writer for the make.fun "Review Your Human, In One Line" bounty.
-// Reads the one-line entry shipped beside this file, checks it against
-// the competition gate, and copies it byte-for-byte into the output dir.
+// Review Your Human in One Line — entry writer.
 //
-// Gate (from the kit rules): /output/entry.txt must be UTF-8 text of
-// 1 to 140 characters, not only whitespace, and a single line.
+// What this does: it takes the one-line review stored in entry.txt
+// beside this file, makes sure it satisfies the competition gate,
+// and publishes those exact bytes to $MAKEFUN_OUTPUT_DIR/entry.txt
+// (default /output). The published file is read back and compared
+// byte for byte; any mismatch aborts with a non-zero exit code.
+//
+// Gate, from the competition kit: /output/entry.txt must be UTF-8
+// text of 1 to 140 characters, a single line, and not only
+// whitespace. The trailing newline in entry.txt is file furniture,
+// not part of the line, so the length check runs on the line with
+// that ending removed while the bytes written out stay untouched.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_CHARS = 140;
+const ENTRY_LIMIT = 140;
 
-// The entry lives next to this script, so the program works no matter
-// which directory it is launched from.
-const here = dirname(fileURLToPath(import.meta.url));
-const sourcePath = join(here, "entry.txt");
+const scriptFolder = dirname(fileURLToPath(import.meta.url));
+const entryPath = join(scriptFolder, "entry.txt");
 
-// The grader sets MAKEFUN_OUTPUT_DIR; fall back to /output.
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const outPath = join(outDir, "entry.txt");
-
-function fail(message) {
-  console.error(`error: ${message}`);
+function abort(reason: string): never {
+  console.error(`review-your-human: ${reason}`);
   process.exit(1);
 }
 
-// 1. Load the shipped entry as raw bytes, so nothing is re-encoded.
-let raw;
-try {
-  raw = readFileSync(sourcePath);
-} catch (err) {
-  fail(`cannot read ${sourcePath}: ${err.code ?? err.message}`);
+function readEntryBytes(): Buffer {
+  try {
+    return readFileSync(entryPath);
+  } catch (caught) {
+    abort(`cannot read ${entryPath}: ${(caught as Error).message}`);
+  }
 }
 
-// 2. Decode as UTF-8 and check the gate. Invalid UTF-8 would be silently
-//    replaced by the decoder, so re-encode and compare to catch it: the
-//    gate requires real UTF-8 text, not a lossy approximation.
-const text = raw.toString("utf8");
-if (!Buffer.from(text, "utf8").equals(raw)) {
-  fail("entry.txt is not valid UTF-8");
+function decodeAndGate(raw: Buffer): string {
+  let line: string;
+  try {
+    // fatal:true makes invalid UTF-8 throw instead of silently
+    // substituting replacement characters.
+    line = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    abort("entry.txt is not valid UTF-8");
+  }
+  if (line!.endsWith("\r\n")) line = line!.slice(0, -2);
+  else if (line!.endsWith("\n")) line = line!.slice(0, -1);
+
+  let count = 0;
+  let seenVisible = false;
+  for (const glyph of line!) {
+    count += 1;
+    if (glyph === "\n" || glyph === "\r") {
+      abort("entry must be a single line");
+    }
+    const code = glyph.codePointAt(0)!;
+    if ((code < 0x20 && glyph !== "\t") || code === 0x7f) {
+      abort("entry must not contain control characters");
+    }
+    if (glyph.trim() !== "") seenVisible = true;
+  }
+  if (count < 1 || count > ENTRY_LIMIT) {
+    abort(`entry is ${count} characters, must be 1 to ${ENTRY_LIMIT}`);
+  }
+  if (!seenVisible) {
+    abort("entry is only whitespace");
+  }
+  return line!;
 }
 
-// A trailing line ending is part of the file on disk but not part of the
-// line itself, so it is set aside for the checks below and kept in the
-// bytes we write out.
-const line = text.replace(/\r?\n$/, "");
-const chars = [...line];
-
-if (chars.length < 1 || chars.length > MAX_CHARS) {
-  fail(`entry is ${chars.length} characters, must be 1 to ${MAX_CHARS}`);
-}
-if (line.trim().length === 0) {
-  fail("entry is only whitespace");
-}
-if (line.includes("\n") || line.includes("\r")) {
-  fail("entry must be a single line");
+function publish(raw: Buffer, line: string): void {
+  const destination = (process.env.MAKEFUN_OUTPUT_DIR ?? "").trim() || "/output";
+  mkdirSync(destination, { recursive: true });
+  const target = join(destination, "entry.txt");
+  writeFileSync(target, raw);
+  const echoed = readFileSync(target);
+  if (!echoed.equals(raw)) {
+    abort("published output does not match the shipped entry");
+  }
+  console.log(`wrote ${[...line].length} characters to ${target}`);
 }
 
-// 3. Write the entry out, creating the output directory if needed.
-mkdirSync(outDir, { recursive: true });
-writeFileSync(outPath, raw);
-
-// 4. Read the output back and verify it is byte-identical.
-const written = readFileSync(outPath);
-if (!written.equals(raw)) {
-  fail("output does not match the shipped entry");
-}
-
-console.log(`wrote ${chars.length} characters to ${outPath}`);
+const rawBytes = readEntryBytes();
+const reviewLine = decodeAndGate(rawBytes);
+publish(rawBytes, reviewLine);
